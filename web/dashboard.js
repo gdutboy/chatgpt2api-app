@@ -85,6 +85,56 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
       )
     );
   }
+  function ImageLightbox({current,total,position,zoomed,broken,onClose,onStep,onToggleZoom,onBroken}){
+    const ref=useRef(null);
+    useIsoLayoutEffect(()=>{
+      const dialog=ref.current;
+      if(!dialog||typeof dialog.showModal!=='function')return;
+      const previous=document.activeElement;
+      if(!dialog.open)dialog.showModal();
+      dialog.querySelector('[data-lightbox-focus]')?.focus();
+      return()=>{
+        if(dialog.open)dialog.close();
+        if(previous?.isConnected)previous.focus();
+      };
+    },[]);
+    useEffect(()=>{
+      if(total<=1||typeof window==='undefined'||typeof window.addEventListener!=='function')return;
+      const onKey=event=>{
+        if(event.key==='ArrowLeft'){event.preventDefault();onStep(-1)}
+        else if(event.key==='ArrowRight'){event.preventDefault();onStep(1)}
+      };
+      window.addEventListener('keydown',onKey);
+      return()=>window.removeEventListener('keydown',onKey);
+    },[total,onStep]);
+    return h('dialog',{
+      ref,
+      className:'c2a-lightbox',
+      role:'dialog',
+      'aria-modal':'true',
+      'aria-label':'大图预览',
+      onCancel:event=>{event.preventDefault();event.stopPropagation?.();onClose()},
+      onClick:event=>{if(event.target===event.currentTarget)onClose()}
+    },
+      h('div',{className:'c2a-lightbox-surface'},
+        h('div',{className:'c2a-lightbox-bar'},
+          h('strong',{className:'c2a-lightbox-title'},total>1?`${current.title}（${position} / ${total}）`:current.title),
+          h('div',{className:'c2a-lightbox-actions'},
+            h(Btn,{onClick:onToggleZoom,disabled:broken},zoomed?'适应窗口':'1:1 原图'),
+            h('a',{className:'c2a-button',href:current.url,download:current.download},'下载原图'),
+            h('button',{type:'button',className:'c2a-modal-close','data-lightbox-focus':true,onClick:onClose,'aria-label':'关闭大图预览'},'×')
+          )
+        ),
+        h('div',{className:'c2a-lightbox-stage'},
+          total>1?h('button',{type:'button',className:'c2a-lightbox-nav prev',onClick:()=>onStep(-1),'aria-label':'上一张'},'‹'):null,
+          broken
+            ?h('div',{className:'c2a-lightbox-error',role:'alert'},'图片内容无法解码或已损坏，无法显示大图预览。')
+            :h('img',{key:current.id,className:'c2a-lightbox-img'+(zoomed?' zoomed':''),src:current.url,alt:current.title,onClick:onToggleZoom,onError:onBroken}),
+          total>1?h('button',{type:'button',className:'c2a-lightbox-nav next',onClick:()=>onStep(1),'aria-label':'下一张'},'›'):null
+        )
+      )
+    );
+  }
   function number(v){const n=Number(v);return Number.isFinite(n)?n.toLocaleString('zh-CN'):'—'}
   function maskToken(v){if(typeof v!=='string'||!v)return '—';return v.slice(0,5)+'••••'+v.slice(-4)}
   function accountToken(a){return String(a?.ref||'')}
@@ -247,6 +297,7 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
     const [imagePrefs,setImagePrefs]=usePanelState('imagePrefs',{defaultModel:'gpt-image-2',defaultImageTier:'auto',loaded:false,saving:false,error:'',message:''});
     const [imageModel,setImageModel]=usePanelState('imageModel','gpt-image-2');
     const [imageTier,setImageTier]=usePanelState('imageTier','auto');
+    const [imageCount,setImageCount]=usePanelState('imageCount',1);
     const [animatedGif,setAnimatedGif]=usePanelState('animatedGif',false);
     const [gifFrameCount,setGifFrameCount]=usePanelState('gifFrameCount',9);
     const [gifFrameDuration,setGifFrameDuration]=usePanelState('gifFrameDuration',200);
@@ -264,6 +315,7 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
     const [taskFileUrls,setTaskFileUrls]=useState({});
     const [taskFileErrors,setTaskFileErrors]=useState({});
     const [historyBusy,setHistoryBusy]=useState('');
+    const [lightbox,setLightbox]=useState(null);
     const taskFileCache=useRef(new Map());
     const taskFilePending=useRef(new Map());
     const [missingReferenceFiles,setMissingReferenceFiles]=usePanelState('missingReferenceFiles',false);
@@ -334,7 +386,96 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
       setAccountPage(page);
       mainRef.current?.querySelector('.c2a-account-tablewrap')?.scrollTo({top:0});
     }
-    function changeTab(next){setAccountDialog('');closeHistoryDetail();setTab(next)}
+    function fileDownloadExt(mimeOrFmt,fallback='png'){
+      const s=String(mimeOrFmt||'').toLowerCase();
+      if(s==='image/jpeg'||s==='jpg'||s==='jpeg')return 'jpg';
+      if(s.includes('/'))return s.split('/')[1]||'png';
+      return ['png','jpg','webp','gif'].includes(s)?s:fallback;
+    }
+    function normalizeResultEntries(res){
+      if(Array.isArray(res?.items)&&res.items.length){
+        return res.items.map((item,idx)=>({
+          id:item?.id||('item-'+idx),
+          url:typeof item?.url==='string'?item.url:'',
+          format:item?.format||'png',
+          error:item?.error||'',
+          index:idx
+        }));
+      }
+      if(res?.url)return [{id:'single',url:res.url,format:res.format||'png',error:'',index:0}];
+      return [];
+    }
+    function normalizeHistoryEntries(files,prefix){
+      return (Array.isArray(files)?files:[]).map((file,idx)=>({
+        id:file?.id||(prefix+'-'+idx),
+        url:taskFileUrls[file?.id]||'',
+        mimeType:file?.mimeType||'',
+        role:file?.role||'',
+        index:idx
+      }));
+    }
+    function resolveLightboxItems(source,taskId){
+      if(source==='result'){
+        if(taskId&&imageResult.taskId&&imageResult.taskId!==taskId)return [];
+        const raw=normalizeResultEntries(imageResult);
+        const requestedTotal=Math.max(1,Number(imageResult.progress?.total||imageResult.requested||1));
+        const useGallery=raw.length>1||requestedTotal>1;
+        return raw.filter(entry=>Boolean(entry.url)).map(entry=>{
+          const ext=fileDownloadExt(entry.format,'png');
+          return {
+            id:entry.id,
+            url:entry.url,
+            title:useGallery?`生成结果 ${entry.index+1}`:'生成结果',
+            download:useGallery?`chatgpt2api-image-${entry.index+1}.${ext}`:`chatgpt2api-image.${ext}`
+          };
+        });
+      }
+      if(source==='history-input'||source==='history-result'){
+        const task=historyDetail.item;
+        if(!task||task.id!==taskId)return [];
+        const rawFiles=source==='history-input'?task.params?.referenceFiles:task.result?.files;
+        const prefix=source==='history-input'?'input':'result';
+        const labelPrefix=source==='history-input'?'参考图':'生成结果';
+        return normalizeHistoryEntries(rawFiles,prefix).filter(entry=>Boolean(entry.url)).map(entry=>{
+          const ext=fileDownloadExt(entry.mimeType,'png');
+          return {
+            id:entry.id,
+            url:entry.url,
+            title:`${labelPrefix} ${entry.index+1}`,
+            download:`chatgpt2api-${entry.id}.${ext}`
+          };
+        });
+      }
+      return [];
+    }
+    function openLightbox(source,taskId,activeId){
+      const items=resolveLightboxItems(source,taskId);
+      if(!items.some(item=>item.id===activeId))return;
+      setLightbox({source,taskId:taskId||'',activeId,zoomed:false,brokenIds:{}});
+    }
+    function closeLightbox(){setLightbox(null)}
+    function stepLightbox(delta){
+      setLightbox(prev=>{
+        if(!prev)return null;
+        const items=resolveLightboxItems(prev.source,prev.taskId);
+        if(!items.length)return null;
+        if(items.length===1)return prev;
+        const cur=items.findIndex(item=>item.id===prev.activeId);
+        const base=cur>=0?cur:0;
+        const next=(base+delta+items.length)%items.length;
+        return {...prev,activeId:items[next].id,zoomed:false};
+      });
+    }
+    function markLightboxBroken(id){
+      setLightbox(prev=>prev?{...prev,zoomed:false,brokenIds:{...prev.brokenIds,[id]:true}}:prev);
+    }
+    function toggleLightboxZoom(){
+      setLightbox(prev=>prev&&!prev.brokenIds?.[prev.activeId]?{...prev,zoomed:!prev.zoomed}:prev);
+    }
+    useEffect(()=>{
+      if(lightbox&&!resolveLightboxItems(lightbox.source,lightbox.taskId).length)setLightbox(null);
+    },[lightbox,imageResult,historyDetail,taskFileUrls]);
+    function changeTab(next){setAccountDialog('');closeHistoryDetail();setLightbox(null);setTab(next)}
     function openAccountDialog(next){setAccountDialog(next)}
     function closeAccountDialog(){setAccountDialog('')}
     function reload(){setHealth(x=>({...x,loading:true}));setRefreshTick(x=>x+1)}
@@ -418,23 +559,38 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
         if(!/^image\/(png|jpeg|webp|gif)$/.test(result.mimeType)||!result.b64_json)throw Error('结果文件不可用');
         const url=`data:${result.mimeType};base64,${result.b64_json}`;
         taskFileCache.current.set(file.id,url);
-        while(taskFileCache.current.size>8)taskFileCache.current.delete(taskFileCache.current.keys().next().value);
+        while(taskFileCache.current.size>24)taskFileCache.current.delete(taskFileCache.current.keys().next().value);
         return url;
       })();
       taskFilePending.current.set(file.id,pending);
       try{return await pending}finally{taskFilePending.current.delete(file.id)}
+    }
+    async function loadResultPreviewItems(files,fallbackFormat='png'){
+      return Promise.all(files.map(async file=>{
+        const fmt=file?.mimeType==='image/jpeg'?'jpg':file?.mimeType?.split('/')[1]||fallbackFormat;
+        try{return {id:file.id,url:await loadTaskFile(file),format:fmt,error:''}}
+        catch(e){return {id:file.id,url:'',format:fmt,error:shortError(e)||'图片预览读取失败'}}
+      }));
     }
     async function applyActiveTask(task,kind,isLive=()=>true){
       if(!task?.id)return;
       const ended=taskFinished(task);
       if(kind==='image'){
         if(panelStore.get('imageResult')?.taskId!==task.id)return;
-        if(!ended){setImageResult(x=>({...x,status:task.status,error:''}));return}
-        const file=task.result?.files?.[0]||task.files?.find(file=>file.role==='result');
-        let url='',error=task.error||'';
-        if(file)try{url=await loadTaskFile(file)}catch(e){error=shortError(e)}
+        const resultFiles=task.result?.files?.length?task.result.files:(task.files||[]).filter(file=>file.role==='result');
+        const requested=task.type==='gif'?1:Math.max(1,Number(task.params?.count||task.progress?.total||resultFiles.length||1));
+        const fallbackFormat=task.type==='gif'?'gif':'png';
+        if(!ended){
+          const items=resultFiles.length?await loadResultPreviewItems(resultFiles,fallbackFormat):[];
+          if(!isLive()||panelStore.get('imageResult')?.taskId!==task.id)return;
+          setImageResult(x=>({...x,loading:true,status:task.status,progress:task.progress||null,requested,items,url:items.find(item=>item.url)?.url||'',format:items[0]?.format||fallbackFormat,error:''}));
+          return;
+        }
+        const items=resultFiles.length?await loadResultPreviewItems(resultFiles,fallbackFormat):[];
         if(!isLive()||panelStore.get('imageResult')?.taskId!==task.id)return;
-        setImageResult({loading:false,taskId:task.id,status:task.status,url,error:url?'':imageFailureText(error||'任务没有可用的结果文件'),format:file?.mimeType==='image/jpeg'?'jpg':file?.mimeType?.split('/')[1]||(task.type==='gif'?'gif':'png')});
+        const firstReady=items.find(item=>item.url);
+        const taskErrorText=task.error?imageFailureText(task.error):(!items.length?imageFailureText('任务没有可用的结果文件'):'');
+        setImageResult({loading:false,taskId:task.id,status:task.status,progress:task.progress||null,requested,items,url:firstReady?.url||'',error:taskErrorText,format:firstReady?.format||items[0]?.format||fallbackFormat});
         reload();
       }else if(kind==='authorize'){
         if(panelStore.get('credentialTaskId')!==task.id||!ended)return;
@@ -476,7 +632,7 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
         if(!latest||panelStore.get('imageResult')?.taskId||panelStore.get('imageResult')?.loading)return;
         const response=await upstream('/local/tasks/'+encodeURIComponent(latest.id));
         if(panelStore.get('imageResult')?.taskId||panelStore.get('imageResult')?.loading)return;
-        setImageResult({loading:true,taskId:latest.id,status:latest.status,url:'',error:'',format:latest.type==='gif'?'gif':'png'});
+        setImageResult({loading:true,taskId:latest.id,status:latest.status,progress:null,requested:1,items:[],url:'',error:'',format:latest.type==='gif'?'gif':'png'});
         await applyActiveTask(response.task,'image');
       }catch{/* A new image can still be submitted when no previous result is available. */}
     }
@@ -493,8 +649,8 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
         setTaskHistory(x=>({...x,...response,items:Array.isArray(response.items)?response.items:[],loading:false,error:''}));
       }catch(e){if(revision===historyListRevision)setTaskHistory(x=>({...x,loading:false,error:shortError(e)}))}
     }
-    function closeHistoryDetail(){historyDetailRevision++;setHistoryDialogId('');setTaskFileUrls({});setTaskFileErrors({});taskFileCache.current.clear()}
-    function openHistoryDetail(id){setHistoryDialogId(id);setTaskFileUrls({});setTaskFileErrors({});void loadHistoryDetail(id)}
+    function closeHistoryDetail(){historyDetailRevision++;setHistoryDialogId('');setTaskFileUrls({});setTaskFileErrors({});setLightbox(prev=>prev?.source?.startsWith('history-')?null:prev);taskFileCache.current.clear()}
+    function openHistoryDetail(id){setHistoryDialogId(id);setTaskFileUrls({});setTaskFileErrors({});setLightbox(prev=>prev?.source?.startsWith('history-')?null:prev);void loadHistoryDetail(id)}
     async function loadHistoryDetail(id,{silent=false}={}){
       const revision=++historyDetailRevision;
       if(!silent)setHistoryDetail({item:null,loading:true,error:''});
@@ -504,7 +660,7 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
         const task=response.task;
         setHistoryDetail({item:task,loading:false,error:''});
         const files=[...(task?.params?.referenceFiles||[]),...(task?.result?.files||[])];
-        await Promise.all(files.slice(0,8).map(async file=>{
+        await Promise.all(files.slice(0,20).map(async file=>{
           try{const url=await loadTaskFile(file);if(revision===historyDetailRevision)setTaskFileUrls(x=>({...x,[file.id]:url}))}
           catch(e){if(revision===historyDetailRevision)setTaskFileErrors(x=>({...x,[file.id]:shortError(e)}))}
         }));
@@ -519,7 +675,7 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
       try{
         const response=await upstream('/local/tasks/'+encodeURIComponent(task.id)+'/retry',{method:'POST',body:{requestId:requestId()},timeoutMs:45000});
         const next=response.task;
-        if(['image','gif'].includes(next.type))setImageResult({loading:true,taskId:next.id,status:next.status,url:'',error:'',format:next.type==='gif'?'gif':'png'});
+        if(['image','gif'].includes(next.type))setImageResult({loading:true,taskId:next.id,status:next.status,progress:null,requested:next.type==='gif'?1:Math.max(1,Number(next.params?.count)||1),items:[],url:'',error:'',format:next.type==='gif'?'gif':'png'});
         else if(next.type==='authorize'){setCredentialTaskId(next.id);setCredentialBusy(true)}
         else if(next.type==='quota'){setQuotaTaskId(next.id);setDoing(true)}
         else if(next.type==='relogin'){setReloginTaskId(next.id);setDoing(true)}
@@ -544,13 +700,20 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
         const missing=Number(params.referenceCount||0)>files.length;
         panelStore.set('imagePrefsInitialized',true);
         panelStore.set('imageTaskRestored',true);
-        setPrompt(params.prompt||'');setImageModel(params.model||'gpt-image-2');setImageTier(params.resolution||'auto');setAnimatedGif(task.type==='gif');setGifFrameCount(params.frame_count||9);setGifFrameDuration(params.frame_duration_ms||200);setImageFiles(files);setMissingReferenceFiles(missing);changeTab('image');
+        setPrompt(params.prompt||'');setImageModel(params.model||'gpt-image-2');setImageTier(params.resolution||'auto');setImageCount(task.type==='gif'?1:Math.min(10,Math.max(1,Number(params.count)||1)));setAnimatedGif(task.type==='gif');setGifFrameCount(params.frame_count||9);setGifFrameDuration(params.frame_duration_ms||200);setImageFiles(files);setMissingReferenceFiles(missing);changeTab('image');
       }catch(e){setHistoryDetail(x=>({...x,error:'无法沿用参数：'+shortError(e)}))}finally{setHistoryBusy('')}
     }
     function viewTask(id){changeTab('history');openHistoryDetail(id)}
-    function renderTaskFiles(files){
-      return h('div',{className:'c2a-task-files'},...files.map(file=>h('div',{key:file.id,className:'c2a-task-file'},
-        taskFileUrls[file.id]?h(React.Fragment,null,h('img',{src:taskFileUrls[file.id],alt:file.role==='input'?'任务参考图':'任务生成结果'}),h('a',{className:'c2a-download',href:taskFileUrls[file.id],download:`chatgpt2api-${file.id}.${file.mimeType==='image/jpeg'?'jpg':file.mimeType?.split('/')[1]||'png'}`},'下载'+(file.role==='input'?'参考图':'结果'))):h('div',{className:'c2a-task-file-placeholder',role:taskFileErrors[file.id]?'alert':'status'},taskFileErrors[file.id]||'正在读取图片…')
+    function renderTaskFiles(files,source='',taskId=''){
+      const prefix=source==='history-input'?'input':'result';
+      const entries=normalizeHistoryEntries(files,prefix);
+      return h('div',{className:'c2a-task-files'},...entries.map(entry=>h('div',{key:entry.id,className:'c2a-task-file'},
+        entry.url?h(React.Fragment,null,
+          source?h('button',{type:'button',className:'c2a-thumb-btn',onClick:()=>openLightbox(source,taskId,entry.id),'aria-label':`查看大图 ${entry.role==='input'?'任务参考图':'任务生成结果'} ${entry.index+1}`,title:'点击查看大图'},
+            h('img',{src:entry.url,alt:entry.role==='input'?'任务参考图':'任务生成结果'})
+          ):h('img',{src:entry.url,alt:entry.role==='input'?'任务参考图':'任务生成结果'}),
+          h('a',{className:'c2a-download',href:entry.url,download:`chatgpt2api-${entry.id}.${fileDownloadExt(entry.mimeType,'png')}`},'下载'+(entry.role==='input'?'参考图':'结果'))
+        ):h('div',{className:'c2a-task-file-placeholder',role:taskFileErrors[entry.id]?'alert':'status'},taskFileErrors[entry.id]||'正在读取图片…')
       )));
     }
     function renderHistoryDetail(){
@@ -569,14 +732,14 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
             h('h4',null,'请求文本摘要'),h('p',{className:'c2a-task-prompt'},task.params?.prompt||'未记录文本内容'),
             h('h4',null,'用量'),
             task.result?.usage?h('div',{className:'c2a-task-meta'},h('span',null,'输入：'+(task.result.usage.input_tokens??task.result.usage.prompt_tokens??'—')+' Token'),h('span',null,'输出：'+(task.result.usage.output_tokens??task.result.usage.completion_tokens??'—')+' Token'),h('span',null,'总计：'+(task.result.usage.total_tokens??'—')+' Token')):h('p',{className:'c2a-help'},'未记录到用量。'),
-            task.result?.files?.length?h(React.Fragment,null,h('h4',null,'生成结果'),renderTaskFiles(task.result.files)):task.params?.path?.startsWith('/v1/images/')?h('p',{className:'c2a-help'},taskFinished(task)?'这条请求未保存图片结果。':'图片生成中，完成后可在此查看结果。'):null,
+            task.result?.files?.length?h(React.Fragment,null,h('h4',null,'生成结果'),renderTaskFiles(task.result.files,'history-result',task.id)):task.params?.path?.startsWith('/v1/images/')?h('p',{className:'c2a-help'},taskFinished(task)?'这条请求未保存图片结果。':'图片生成中，完成后可在此查看结果。'):null,
             task.result?.imageError?h('p',{className:'c2a-alert',role:'alert'},task.result.imageError):null,
             h('p',{className:'c2a-help'},'保存请求摘要、状态和已采集的图片结果；完整对话和原始响应不在此处保存。')
           ):['image','gif'].includes(task.type)?h(React.Fragment,null,
-            h('div',{className:'c2a-task-meta'},h('span',null,'模型：'+(task.params?.model||'—')),h('span',null,'分辨率：'+(task.params?.resolution||task.params?.size||'自动')),task.type==='gif'?h('span',null,`动画：${task.params?.frame_count||9} 帧 · ${task.params?.frame_duration_ms||200} 毫秒/帧`):null),
+            h('div',{className:'c2a-task-meta'},h('span',null,'模型：'+(task.params?.model||'—')),h('span',null,'分辨率：'+(task.params?.resolution||task.params?.size||'自动')),task.type==='image'?h('span',null,`数量：${task.params?.count||1} 张`):null,task.type==='gif'?h('span',null,`动画：${task.params?.frame_count||9} 帧 · ${task.params?.frame_duration_ms||200} 毫秒/帧`):null),
             h('h4',null,'提示词'),h('p',{className:'c2a-task-prompt'},task.params?.prompt||'—'),
-            task.params?.referenceFiles?.length?h(React.Fragment,null,h('h4',null,'参考图片'),renderTaskFiles(task.params.referenceFiles)):null,
-            task.result?.files?.length?h(React.Fragment,null,h('h4',null,'生成结果'),renderTaskFiles(task.result.files)):h('p',{className:'c2a-help'},taskFinished(task)?'没有可用的生成结果。':'任务正在后台执行，可关闭本窗口稍后查看。')
+            task.params?.referenceFiles?.length?h(React.Fragment,null,h('h4',null,'参考图片'),renderTaskFiles(task.params.referenceFiles,'history-input',task.id)):null,
+            task.result?.files?.length?h(React.Fragment,null,h('h4',null,'生成结果'),renderTaskFiles(task.result.files,'history-result',task.id)):h('p',{className:'c2a-help'},taskFinished(task)?'没有可用的生成结果。':'任务正在后台执行，可关闭本窗口稍后查看。')
           ):h(React.Fragment,null,
             h('p',{className:'c2a-info'},taskSummary(task)),
             ['quota','relogin'].includes(task.type)&&Number(task.progress?.total)>0?h('progress',{className:'c2a-task-progress',max:task.progress.total,value:Math.min(task.progress.processed||0,task.progress.total),'aria-label':task.type==='relogin'?'账号重新登录进度':'账号额度刷新进度'}):null,
@@ -990,7 +1153,8 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
       if(animatedGif&&(!Number.isInteger(Number(gifFrameDuration))||Number(gifFrameDuration)<20||Number(gifFrameDuration)>2000||Number(gifFrameDuration)%10)){setImageResult({loading:false,url:'',error:'每帧时长须为 20–2000 毫秒且为 10 毫秒整数倍'});return}
       if(imageFiles.length>4){setImageResult({loading:false,url:'',error:'最多选择 4 张参考图'});return}
       if(imageFiles.some(x=>x.size>MAX_FILE_SIZE)){setImageResult({loading:false,url:'',error:'每张参考图不得超过 12 MB'});return}
-      setImageResult({loading:true,url:'',error:''});
+      const chosenCount=animatedGif?1:Math.min(10,Math.max(1,Number(imageCount)||1));
+      setImageResult({loading:true,progress:null,requested:chosenCount,items:[],url:'',error:''});
       try{
         const images=await Promise.all(imageFiles.map(file=>new Promise((resolve,reject)=>{
           const reader=new FileReader();reader.onerror=()=>reject(Error('图片读取失败'));
@@ -1001,9 +1165,9 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
           };
           reader.readAsDataURL(file);
         })));
-        const task=await submitTask(animatedGif?'gif':'image',{model:imageModel,prompt:pr,n:1,response_format:'b64_json',...(animatedGif?{size:'auto',output_format:'gif',frame_count:Number(gifFrameCount),frame_duration_ms:Number(gifFrameDuration)}:{resolution:imageTier}),...(images.length?{images}:{})});
-        setImageResult({loading:true,taskId:task.id,status:task.status,url:'',error:'',format:animatedGif?'gif':'png'});
-      }catch(e){setImageResult({loading:false,url:'',error:imageFailureText(shortError(e))})}
+        const task=await submitTask(animatedGif?'gif':'image',{model:imageModel,prompt:pr,n:1,count:chosenCount,response_format:'b64_json',...(animatedGif?{size:'auto',output_format:'gif',frame_count:Number(gifFrameCount),frame_duration_ms:Number(gifFrameDuration)}:{resolution:imageTier}),...(images.length?{images}:{})});
+        setImageResult({loading:true,taskId:task.id,status:task.status,progress:task.progress||null,requested:chosenCount,items:[],url:'',error:'',format:animatedGif?'gif':'png'});
+      }catch(e){setImageResult({loading:false,progress:null,requested:1,items:[],url:'',error:imageFailureText(shortError(e))})}
     }
     async function loadImagesFolder(){
       try{
@@ -1378,7 +1542,7 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
             h('p',{className:'c2a-help'},'供其他 DSH Host 插件通过依赖注入调用；第三方客户端使用独立 API Key。'))
         ):
         tab==='image'?h('div',{className:'c2a-workspace'},
-          h('div',{className:'c2a-sectiontitle'},h('div',null,h('h2',null,'图片生成'),h('p',null,text('调用当前插件托管的生图服务，一次生成一张图。','调用本机号池的生图服务，一次生成一张图。')))),
+          h('div',{className:'c2a-sectiontitle'},h('div',null,h('h2',null,'图片生成'),h('p',null,'调用本机号池的生图服务，支持一次并发生成 1–10 张图。'))),
           h('div',{className:'c2a-columns'},
             h(Card,{title:'创建生图任务'},
               h('label',{className:'c2a-fieldlabel'},'提示词'),
@@ -1400,9 +1564,15 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
               h('p',{className:'c2a-help'},'不保存图片比例。提示词中明确写出 16:9、9:16、1:1 等比例后，会结合当前档位生成目标尺寸；未指定比例时使用后端自动尺寸。上游模型可能不支持某些高分辨率组合。'),
               imagePrefs.error?h('p',{className:'c2a-alert'},imagePrefs.error):null,
               imagePrefs.message?h('p',{className:'c2a-info'},imagePrefs.message):null,
+              h('label',{className:'c2a-fieldlabel'},'生成数量'),
+              h('div',{className:'c2a-formrow'},
+                h('select',{className:'c2a-input',value:animatedGif?1:imageCount,'aria-label':'生成数量',disabled:animatedGif,onChange:e=>setImageCount(Math.min(10,Math.max(1,Number(e.target.value)||1)))},
+                  ...[1,2,3,4,5,6,7,8,9,10].map(n=>h('option',{key:n,value:n},`${n} 张`)))
+              ),
+              h('p',{className:'c2a-help'},'多张生成通过多路独立并发请求完成，单张失败不影响其余图片。'),
               h('label',{className:'c2a-fieldlabel'},'动图 GIF'),
               h('div',{className:'c2a-formrow'},
-                h('label',null,h('input',{type:'checkbox',checked:animatedGif,'aria-label':'动图 GIF',onChange:e=>{const checked=e.target.checked;setAnimatedGif(checked);if(checked&&!['gpt-image-2.6','gpt-image-2.6-flare','gpt-image-2.6-sunburst'].includes(imageModel))setImageModel('gpt-image-2.6')}}),'生成 GIF 动画（号池）')
+                h('label',null,h('input',{type:'checkbox',checked:animatedGif,'aria-label':'动图 GIF',onChange:e=>{const checked=e.target.checked;setAnimatedGif(checked);if(checked){setImageCount(1);if(!['gpt-image-2.6','gpt-image-2.6-flare','gpt-image-2.6-sunburst'].includes(imageModel))setImageModel('gpt-image-2.6')}}}),'生成 GIF 动画（号池）')
               ),
               animatedGif?h(React.Fragment,null,
                 h('p',{className:'c2a-help'},gifCapability.enabled?'GIF 由现有 ChatGPT 号池账号通过生图会话生成；是否成功取决于上游账号、模型是否开放 GIF 能力。':text('号池 GIF 通道尚未就绪，请重启 DSH 并确认本地后端运行正常；不需要官方 API Key。','号池 GIF 通道尚未就绪，请重启程序并确认本地后端运行正常；不需要官方 API Key。')),
@@ -1418,7 +1588,7 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
               missingReferenceFiles?h('p',{className:'c2a-alert'},'原任务的参考图片未完整保存，请重新选择参考图片。'):null,
               h('p',{className:'c2a-help'},imageFiles.length?'已选择 '+imageFiles.length+' 张参考图；每张最大 12MB。':'不选择图片则走文生图；选择参考图则走图片编辑接口。'),
               h('div',{className:'c2a-formrow'},
-                h(Btn,{primary:true,onClick:generate,disabled:imageResult.loading},imageResult.loading?(imageResult.status==='queued'?'任务排队中…':'正在生成…'):(animatedGif?'生成 GIF 动画':'生成一张图片')),
+                h(Btn,{primary:true,onClick:generate,disabled:imageResult.loading},imageResult.loading?(Number(imageResult.progress?.total||imageResult.requested)>1&&imageResult.status!=='queued'?`正在生成 ${Number(imageResult.progress?.completed||0)}/${Number(imageResult.progress?.total||imageResult.requested)} 张…`:(imageResult.status==='queued'?'任务排队中…':'正在生成…')):(animatedGif?'生成 GIF 动画':(Number(imageCount)>1?`并发生成 ${Number(imageCount)} 张图片`:'生成一张图片'))),
                 h(Btn,{onClick:openImagesFolder,disabled:folderBusy,title:'在本机文件管理器中打开后端按日期保存历史图片的目录'},folderBusy?'正在打开…':'打开历史图片文件夹')
               ),
               folderNote?h('p',{className:'c2a-help'},folderNote):null,
@@ -1431,7 +1601,47 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
             h(Card,{title:'生成结果'},
               imageResult.taskId?h('div',{className:'c2a-task-result-note'},h(Chip,{kind:taskKind({status:imageResult.status})},TASK_STATUSES[imageResult.status]||'已提交'),h(Btn,{onClick:()=>viewTask(imageResult.taskId)},'查看任务'),h('span',null,'可关闭网页，稍后在历史任务中查看。')):null,
               imageResult.error?h('div',{className:'c2a-alert'},imageResult.error):null,
-              imageResult.url?h('div',{className:'c2a-result'},h('img',{src:imageResult.url,alt:'生成结果'}),h('a',{className:'c2a-download',href:imageResult.url,download:'chatgpt2api-image.'+(['png','jpg','webp','gif'].includes(imageResult.format)?imageResult.format:'png')},'下载图片')):h('div',{className:'c2a-result-empty'},imageResult.loading?'正在等待后端生成结果…':'生成完成后图片显示在这里')
+              (()=>{
+                const items=normalizeResultEntries(imageResult);
+                const requestedTotal=Math.max(1,Number(imageResult.progress?.total||imageResult.requested||1));
+                const useGallery=items.length>1||requestedTotal>1;
+                const doneCount=Math.min(requestedTotal,Number(imageResult.progress?.completed||items.length));
+                const progressNote=imageResult.loading&&requestedTotal>1
+                  ?h('div',{className:'c2a-image-progress',role:'status'},
+                      h('span',null,`已完成 ${doneCount}/${requestedTotal} 张`),
+                      h('progress',{max:requestedTotal,value:doneCount,'aria-label':'并发生成进度'})
+                    )
+                  :null;
+                if(items.length>0&&useGallery){
+                  return h(React.Fragment,null,
+                    progressNote,
+                    h('div',{className:'c2a-result-grid'},...items.map((item)=>h('div',{key:item.id,className:'c2a-result-card'},
+                      item.url
+                        ?h(React.Fragment,null,
+                            h('button',{type:'button',className:'c2a-thumb-btn',onClick:()=>openLightbox('result',imageResult.taskId||'',item.id),'aria-label':`查看大图 第 ${item.index+1} 张`,title:'点击查看大图'},
+                              h('img',{src:item.url,alt:`生成结果 ${item.index+1}`})
+                            ),
+                            h('a',{className:'c2a-download',href:item.url,download:`chatgpt2api-image-${item.index+1}.${fileDownloadExt(item.format,'png')}`},`下载第 ${item.index+1} 张`)
+                          )
+                        :h('div',{className:'c2a-result-card-error',role:'alert'},item.error||'图片预览读取失败')
+                    )))
+                  );
+                }else if(items.length>0){
+                  const sole=items[0];
+                  return sole.url
+                    ?h('div',{className:'c2a-result'},
+                        h('button',{type:'button',className:'c2a-thumb-btn',onClick:()=>openLightbox('result',imageResult.taskId||'',sole.id),'aria-label':'查看大图',title:'点击查看大图'},
+                          h('img',{src:sole.url,alt:'生成结果'})
+                        ),
+                        h('a',{className:'c2a-download',href:sole.url,download:'chatgpt2api-image.'+fileDownloadExt(sole.format,'png')},'下载图片')
+                      )
+                    :h('div',{className:'c2a-result-card-error',role:'alert'},sole.error||'图片预览读取失败');
+                }
+                return h(React.Fragment,null,
+                  progressNote,
+                  h('div',{className:'c2a-result-empty'},imageResult.loading?(requestedTotal>1?`正在并发生成 ${requestedTotal} 张图片…`:'正在等待后端生成结果…'):'生成完成后图片显示在这里')
+                );
+              })()
             )
           )
         ):
@@ -1536,7 +1746,27 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
           h(Card,{title:'注意事项'},h('p',{className:'c2a-help'},'chatgpt2api 是对网站接口的逆向研究，可能失效或导致账号受限。仅使用你本人有权限使用的账号，并遵循上游项目和平台的规则。'))
         )
       ),
-      h('footer',{className:'c2a-footer'},h('span',null,text('ChatGPT2API Native · 跨平台 x64 · DSH Host + OpenAI 兼容 HTTP API','ChatGPT2API · 独立运行 · OpenAI 兼容 HTTP API')),h('span',null,text('管理免密码 · 第三方 API Key 独立隔离','本机会话管理 · 第三方 API Key 独立隔离')))
+      h('footer',{className:'c2a-footer'},h('span',null,text('ChatGPT2API Native · 跨平台 x64 · DSH Host + OpenAI 兼容 HTTP API','ChatGPT2API · 独立运行 · OpenAI 兼容 HTTP API')),h('span',null,text('管理免密码 · 第三方 API Key 独立隔离','本机会话管理 · 第三方 API Key 独立隔离'))),
+      (()=>{
+        if(!lightbox)return null;
+        const items=resolveLightboxItems(lightbox.source,lightbox.taskId);
+        if(!items.length)return null;
+        const idx=items.findIndex(item=>item.id===lightbox.activeId);
+        const safeIdx=idx>=0?idx:0;
+        const current=items[safeIdx];
+        if(!current)return null;
+        return h(ImageLightbox,{
+          current,
+          total:items.length,
+          position:safeIdx+1,
+          zoomed:!!lightbox.zoomed,
+          broken:!!lightbox.brokenIds?.[current.id],
+          onClose:closeLightbox,
+          onStep:stepLightbox,
+          onToggleZoom:toggleLightboxZoom,
+          onBroken:()=>markLightboxBroken(current.id)
+        });
+      })()
     );
   }
   return {Dashboard,HeaderIcon,LogoMark,urlClean,PANEL,imageFailureText,DEFAULT_PROMPT};
